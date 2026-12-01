@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+# codex-task.sh — one entry point for handing work to the Codex CLI from any
+# "commander" agent (Claude Code, Antigravity, Gemini CLI, Cursor, ...).
+#
+# Subcommands:
+#   check                                    verify codex is installed and logged in
+#   new    --cwd DIR --slug NAME [--plan-ref REF]
+#                                            create a handoff file from the template
+#                                            (with dirty-tree baseline); prints its path
+#   list   --cwd DIR                         list handoff files for this repo (newest first)
+#   status (--handoff FILE | --cwd DIR) [--tail N]
+#                                            inspect latest run/resume progress from logs
+#   run    --cwd DIR --brief FILE|- [opts]   start a new Codex task (workspace-write sandbox)
+#   resume --cwd DIR --brief FILE|- --append-to HANDOFF
+#                                            continue the Codex session bound to HANDOFF
+#                                            (or --thread ID; --last only if explicitly asked)
+#   review --cwd DIR [--uncommitted|--base BRANCH|--commit SHA] [--focus TEXT]
+#                                            second-opinion review, enforced read-only:
+#                                            read-only sandbox, user config / MCP / plugins not loaded
+# Options:
+#   --model MODEL                    override model (default: inherit ~/.codex/config.toml)
+#   --effort low|medium|high|xhigh|ultra
+#                                    override reasoning effort (default: inherit ~/.codex/config.toml)
+#   --tier default|fast              override service_tier (default: inherit ~/.codex/config.toml)
+#   --fast                           shorthand for --tier fast (Codex fast mode)
+#   --worktree                       (run) let Codex work in a new managed git worktree
+#   --append-to FILE                 (run/resume) handoff file to append the report to (default: --brief)
+#   --no-append                      (run/resume) don't append the report anywhere
+#   --thread ID | --last             (resume) session to continue; default: the ID that `run`
+#                                    stored next to the handoff file (<handoff>.thread)
+#   --handoff FILE                   (status) handoff file to inspect
+#   --tail N                         (status) number of recent events to show (default: 8)
+#   --out DIR                        where report.md / logs go (default: <handoff>.logs/<timestamp>)
+#   --dry-run                        print the codex command instead of running it
+#
+# Handoff files live outside the repo:
+#   ${CODEX_HANDOFF_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-handoff}/<repo>/<date>-<ref>-<slug>.md
+# Never uses --dangerously-* flags.
+set -euo pipefail
+
+die() { echo "codex-task: $*" >&2; exit 2; }
+usage() { awk 'NR>1 && /^#/{sub(/^# ?/,"");print;next} NR>1{exit}' "$0"; }
+here=$(cd "$(dirname "$0")" && pwd)
+template="$here/../references/brief-template.md"
+
+[ $# -ge 1 ] || { usage; exit 2; }
+cmd=$1; shift
+case "$cmd" in
+  check|new|list|status|run|resume|review) ;;
+  -h|--help|help) usage; exit 0 ;;
+  *) die "unknown subcommand: $cmd (expected check|new|list|status|run|resume|review)" ;;
+esac
+
+cwd="" brief="" model="" effort="" tier="" out="" dry=0 scope="" scope_arg="" focus=""
+slug="" plan_ref="" worktree=0 append=1 append_to="" thread="" use_last=0
+handoff="" tail_n=8
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cwd) cwd=${2:?--cwd needs a value}; shift 2 ;;
+    --brief) brief=${2:?--brief needs a value}; shift 2 ;;
+    --model) model=${2:?--model needs a value}; shift 2 ;;
+    --effort) effort=${2:?--effort needs a value}; shift 2 ;;
+    --tier) tier=${2:?--tier needs a value}; shift 2 ;;
+    --fast) tier="fast"; shift ;;
+    --out) out=${2:?--out needs a value}; shift 2 ;;
+    --slug) slug=${2:?--slug needs a value}; shift 2 ;;
+    --plan-ref) plan_ref=${2:?--plan-ref needs a value}; shift 2 ;;
+    --worktree) worktree=1; shift ;;
+    --no-append) append=0; shift ;;
+    --append-to) append_to=${2:?--append-to needs a file}; shift 2 ;;
+    --thread) thread=${2:?--thread needs an id}; shift 2 ;;
+    --last) use_last=1; shift ;;
+    --handoff) handoff=${2:?--handoff needs a file}; shift 2 ;;
+    --tail) tail_n=${2:?--tail needs a number}; shift 2 ;;
+    --dry-run) dry=1; shift ;;
+    --uncommitted) scope="--uncommitted"; shift ;;
+    --base) scope="--base"; scope_arg=${2:?--base needs a branch}; shift 2 ;;
+    --commit) scope="--commit"; scope_arg=${2:?--commit needs a sha}; shift 2 ;;
+    --focus) focus=${2:?--focus needs text}; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+if [ -n "$model" ]; then
+  printf '%s' "$model" | grep -qE '^[A-Za-z0-9._:/-]+$' || die "invalid --model: $model"
+fi
+if [ -n "$effort" ]; then
+  case "$effort" in low|medium|high|xhigh|ultra) ;; *) die "--effort must be low|medium|high|xhigh|ultra" ;; esac
+fi
+if [ -n "$tier" ]; then
+  case "$tier" in default|fast) ;; *) die "--tier must be default|fast" ;; esac
+fi
+printf '%s' "$tail_n" | grep -qE '^[0-9]+$' || die "--tail must be a non-negative integer"
+
+if [ "$cmd" = check ]; then
+  command -v codex >/dev/null || die "codex CLI not found (install: npm i -g @openai/codex or brew install codex)"
+  codex --version
+  codex login status
+  exit 0
+fi
+
+home_dir="${CODEX_HANDOFF_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-handoff}"
+
+# Helper: extract top-level (before first [section]) TOML scalar value from config.toml.
+toml_top_string() {
+  local key=$1 file=$2
+  awk -v k="$key" '
+    /^\[/ { exit }
+    $0 ~ "^[ \t]*" k "[ \t]*=" {
+      sub(/^[^=]*=[ \t]*"/, "")
+      sub(/".*$/, "")
+      print
+      exit
+    }
+  ' "$file"
+}
+
+toml_top_int() {
+  local key=$1 file=$2
+  awk -v k="$key" '
+    /^\[/ { exit }
+    $0 ~ "^[ \t]*" k "[ \t]*=" {
+      sub(/^[^=]*=[ \t]*/, "")
+      sub(/[ \t]*(#.*)?$/, "")
+      if ($0 ~ /^[0-9]+$/) print $0
+      exit
+    }
+  ' "$file"
+}
+
+if [ "$cmd" = status ]; then
+  if [ -z "$handoff" ]; then
+    [ -n "$cwd" ] || die "status requires --handoff FILE or --cwd DIR"
+    [ -d "$cwd" ] || die "--cwd is not a directory: $cwd"
+    cwd=$(cd "$cwd" && pwd)
+    repo_root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || echo "$cwd")
+    handoff_dir="$home_dir/$(basename "$repo_root")"
+    [ -d "$handoff_dir" ] || die "no handoff directory: $handoff_dir"
+    handoff=$(ls -1t "$handoff_dir"/*.md 2>/dev/null | head -1 || true)
+    [ -n "$handoff" ] || die "no handoff files in $handoff_dir"
+  fi
+  [ -f "$handoff" ] || die "handoff file not found: $handoff"
+  echo "handoff: $handoff"
+  tf="${handoff%.md}.thread"
+  tid=""
+  if [ -s "$tf" ]; then
+    tid=$(cat "$tf")
+  fi
+  logs_root="${handoff%.md}.logs"
+  if [ ! -d "$logs_root" ]; then
+    [ -z "$tid" ] || { echo "thread:  $tid"; echo "resume:  codex resume $tid"; }
+    echo "status:  not started (no logs dir: $logs_root)"
+    exit 0
+  fi
+  latest_log=$(ls -1dt "$logs_root"/* 2>/dev/null | head -1 || true)
+  if [ -z "$latest_log" ]; then
+    [ -z "$tid" ] || { echo "thread:  $tid"; echo "resume:  codex resume $tid"; }
+    echo "status:  not started (empty logs dir)"
+    exit 0
+  fi
+  if [ -z "$tid" ] && [ -s "$latest_log/events.jsonl" ]; then
+    tid=$(awk 'match($0, /"type":"thread\.started","thread_id":"[^"]+"/) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^.*"thread_id":"/, "", s)
+      sub(/"$/, "", s)
+      print s
+      exit
+    }' "$latest_log/events.jsonl")
+  fi
+  if [ -n "$tid" ]; then
+    echo "thread:  $tid"
+    echo "resume:  codex resume $tid"
+  fi
+  echo "latest:  $latest_log"
+  if [ -s "$latest_log/report.md" ]; then
+    echo "state:   finished (report.md present)"
+  else
+    echo "state:   running or incomplete (no report.md yet)"
+  fi
+  if [ -f "$latest_log/events.jsonl" ]; then
+    lines=$(wc -l < "$latest_log/events.jsonl" | tr -d ' ')
+    mtime=$(date -r "$latest_log/events.jsonl" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
+    echo "events:  ${lines} lines${mtime:+ (updated $mtime)}"
+    if [ "$tail_n" -gt 0 ] && [ "$lines" -gt 0 ]; then
+      echo "--- recent events (last $tail_n) ---"
+      if command -v python3 >/dev/null 2>&1; then
+        python3 - "$latest_log/events.jsonl" "$tail_n" <<'PY'
+import json, sys
+path, limit = sys.argv[1], int(sys.argv[2])
+with open(path, "r", encoding="utf-8", errors="replace") as f:
+    raw = f.readlines()[-limit:]
+for line in raw:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        ev = json.loads(line)
+    except Exception:
+        print(line[:160])
+        continue
+    t = ev.get("type", "?")
+    item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+    itype = item.get("type", "")
+    detail = ""
+    if t == "thread.started":
+        detail = f"thread_id={ev.get('thread_id', '')}"
+    elif item:
+        for k in ("command", "text", "status", "name"):
+            v = item.get(k)
+            if isinstance(v, str) and v.strip():
+                detail = v.strip().replace("\n", " ")[:120]
+                break
+        if not detail and isinstance(item.get("changes"), list):
+            paths = [c.get("path", "") for c in item["changes"][:3] if isinstance(c, dict)]
+            detail = "changes: " + ", ".join(p for p in paths if p)
+    elif isinstance(ev.get("usage"), dict):
+        u = ev["usage"]
+        detail = f"in={u.get('input_tokens','?')} out={u.get('output_tokens','?')}"
+    tag = f"{t} ({itype})" if itype else t
+    print(f"- {tag}{': ' + detail if detail else ''}")
+PY
+      else
+        tail -n "$tail_n" "$latest_log/events.jsonl"
+      fi
+    fi
+  fi
+  if [ -s "$latest_log/stderr.log" ]; then
+    echo "--- stderr (tail 5) ---"
+    tail -n 5 "$latest_log/stderr.log"
+  fi
+  exit 0
+fi
+
+[ -n "$cwd" ] || die "--cwd is required"
+[ -d "$cwd" ] || die "--cwd is not a directory: $cwd"
+cwd=$(cd "$cwd" && pwd)
+# Group handoffs by the repo's top-level dir name (falls back to the dir itself).
+repo_root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || echo "$cwd")
+handoff_dir="$home_dir/$(basename "$repo_root")"
+stamp=$(date +%Y%m%d-%H%M%S)
+
+clean() { printf '%s' "$1" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//'; }
+
+if [ "$cmd" = new ]; then
+  [ -n "$slug" ] || die "--slug is required"
+  [ -f "$template" ] || die "template not found: $template"
+  name="$(date +%Y-%m-%d)"; [ -z "$plan_ref" ] || name="$name-$(clean "$plan_ref")"
+  file="$handoff_dir/$name-$(clean "$slug").md"
+  [ ! -e "$file" ] || die "already exists: $file"
+  mkdir -p "$handoff_dir"
+  dirty_raw=$(git -C "$repo_root" status --short 2>/dev/null || true)
+  if [ -z "$dirty_raw" ]; then
+    dirty_summary="(clean working tree)"
+  else
+    dirty_summary=$(printf '%s\n' "$dirty_raw" | awk '
+      NR <= 12 { items = items (items ? ", " : "") "`" $0 "`" }
+      END {
+        if (NR > 12) items = items " (+ " (NR - 12) " more)"
+        print items
+      }
+    ')
+  fi
+  # The template's first fenced markdown block is the handoff skeleton.
+  awk -v pref="${plan_ref:-<plan reference>}" -v repo="$repo_root" -v dirty="$dirty_summary" '
+    function repl(s, tok, val,    i) {
+      while ((i = index(s, tok)) > 0) {
+        s = substr(s, 1, i - 1) val substr(s, i + length(tok))
+      }
+      return s
+    }
+    /^```markdown$/ { f=1; next }
+    f && /^```$/ { exit }
+    f {
+      line = repl($0, "<PLAN_REF>", pref)
+      line = repl(line, "<REPO>", repo)
+      line = repl(line, "<DIRTY_FILES>", dirty)
+      print line
+    }
+  ' "$template" > "$file"
+  echo "$file"
+  exit 0
+fi
+
+if [ "$cmd" = list ]; then
+  [ -d "$handoff_dir" ] || { echo "(no handoff files in $handoff_dir)"; exit 0; }
+  ls -1t "$handoff_dir"/*.md 2>/dev/null | while read -r f; do
+    n=$(grep -c '^## Result — ' "$f" || true)
+    printf '%s  (%s result%s)\n' "$f" "$n" "$([ "$n" = 1 ] || echo s)"
+  done
+  exit 0
+fi
+
+if [ "$cmd" != review ]; then
+  [ -n "$brief" ] || die "--brief FILE (or - for stdin) is required"
+  [ "$brief" = - ] || [ -f "$brief" ] || die "brief file not found: $brief"
+fi
+[ "$cmd" != review ] || append=0
+[ -n "$append_to" ] || append_to=$brief
+[ "$append_to" != - ] || append=0
+[ "$append" = 0 ] || [ -f "$append_to" ] || die "--append-to file not found: $append_to"
+# The Codex thread bound to a handoff lives next to it, written by `run`.
+thread_file=""; [ "$append" = 0 ] || thread_file="${append_to%.md}.thread"
+if [ "$cmd" = resume ] && [ -z "$thread" ] && [ "$use_last" = 0 ]; then
+  [ -n "$thread_file" ] && [ -s "$thread_file" ] && thread=$(cat "$thread_file")
+  [ -n "$thread" ] || die "no Codex thread bound to this handoff: pass --append-to <handoff> (written by run), --thread ID, or --last"
+fi
+[ -z "$thread" ] || printf '%s' "$thread" | grep -qE '^[A-Za-z0-9._-]+$' || die "invalid thread id: $thread"
+
+if [ -z "$out" ]; then
+  if [ "$append" = 1 ]; then
+    out="${append_to%.md}.logs/$cmd-$stamp"
+  else
+    out="$home_dir/_adhoc/$(basename "$repo_root")-$cmd-$stamp"
+  fi
+fi
+
+model_args=()
+[ -z "$model" ] || model_args=(-c "model=\"$model\"")
+effort_args=()
+[ -z "$effort" ] || effort_args=(-c "model_reasoning_effort=\"$effort\"")
+tier_args=()
+[ -z "$tier" ] || tier_args=(-c "service_tier=\"$tier\"")
+
+case "$cmd" in
+  run)
+    argv=(codex exec -C "$cwd" -s workspace-write ${model_args[@]+"${model_args[@]}"} ${effort_args[@]+"${effort_args[@]}"} ${tier_args[@]+"${tier_args[@]}"})
+    [ "$worktree" = 0 ] || argv+=(--worktree)
+    argv+=(--json -o "$out/report.md" -) ;;
+  resume)
+    # `codex exec resume` has no -C / -s: run from inside the repo and set the sandbox via config.
+    # Resume the thread bound to this handoff, not whatever ran last in this directory
+    # (a review or another task in the same dir would otherwise be picked up).
+    argv=(codex exec resume -c 'sandbox_mode="workspace-write"' ${model_args[@]+"${model_args[@]}"} ${effort_args[@]+"${effort_args[@]}"} ${tier_args[@]+"${tier_args[@]}"} --json -o "$out/report.md")
+    if [ -n "$thread" ]; then argv+=("$thread" -); else argv+=(--last -); fi ;;
+  review)
+    # Read-only is a promise of this skill, so enforce it:
+    #  - `review` has no -s flag: set the sandbox via config;
+    #  - --ignore-user-config drops every MCP server and plugin (their tools run outside the
+    #    sandbox; plugin-provided servers can't be disabled one by one). Auth is kept.
+    #  - carry over only safe top-level read-only model settings from config.toml.
+    argv=(codex exec review --ignore-user-config -c 'sandbox_mode="read-only"')
+    cfg_toml="${CODEX_HOME:-$HOME/.codex}/config.toml"
+    if [ -f "$cfg_toml" ]; then
+      if [ -z "$model" ]; then
+        user_model=$(toml_top_string model "$cfg_toml")
+        [ -z "$user_model" ] || argv+=(-c "model=\"$user_model\"")
+      fi
+      if [ -z "$effort" ]; then
+        user_effort=$(toml_top_string model_reasoning_effort "$cfg_toml")
+        [ -z "$user_effort" ] || argv+=(-c "model_reasoning_effort=\"$user_effort\"")
+      fi
+      if [ -z "$tier" ]; then
+        user_tier=$(toml_top_string service_tier "$cfg_toml")
+        [ -z "$user_tier" ] || argv+=(-c "service_tier=\"$user_tier\"")
+      fi
+      user_ctx=$(toml_top_int model_context_window "$cfg_toml")
+      [ -z "$user_ctx" ] || argv+=(-c "model_context_window=$user_ctx")
+      user_compact=$(toml_top_int model_auto_compact_token_limit "$cfg_toml")
+      [ -z "$user_compact" ] || argv+=(-c "model_auto_compact_token_limit=$user_compact")
+    fi
+    argv+=(${model_args[@]+"${model_args[@]}"} ${effort_args[@]+"${effort_args[@]}"} ${tier_args[@]+"${tier_args[@]}"} -o "$out/report.md")
+    [ -n "$scope" ] || scope="--uncommitted"
+    if [ -z "$focus" ]; then
+      argv+=("$scope"); [ -z "$scope_arg" ] || argv+=("$scope_arg")
+    else
+      # codex rejects scope flags together with a custom prompt: describe the scope in the prompt instead.
+      case "$scope" in
+        --uncommitted) what="the uncommitted changes (staged, unstaged and untracked; see git status / git diff HEAD)" ;;
+        --base) what="the changes on the current branch relative to $scope_arg (git diff $scope_arg...HEAD)" ;;
+        --commit) what="the changes introduced by commit $scope_arg (git show $scope_arg)" ;;
+      esac
+      argv+=("Review $what. Report concrete bugs with file:line, severity (P0/P1/P2) and a failure scenario. Focus: $focus")
+    fi ;;
+esac
+
+if [ "$dry" = 1 ]; then
+  printf 'cd %q &&' "$cwd"; printf ' %q' "${argv[@]}"
+  if [ "$cmd" != review ]; then
+    if [ "$brief" = - ]; then printf ' < (stdin)'; else printf ' < %q' "$brief"; fi
+  fi
+  printf '\n'
+  exit 0
+fi
+
+stream_events() {
+  local events_file=$1 tf=$2
+  awk -v ef="$events_file" -v tf="$tf" '
+    {
+      print $0 > ef
+      fflush(ef)
+      if (!found && match($0, /"type":"thread\.started","thread_id":"[^"]+"/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^.*"thread_id":"/, "", s)
+        sub(/"$/, "", s)
+        found = 1
+        if (tf != "") {
+          print s > tf
+          close(tf)
+        }
+        printf "codex-task: thread_id=%s  (resume: codex resume %s)\n", s, s > "/dev/stderr"
+        fflush("/dev/stderr")
+      }
+    }
+  '
+}
+
+command -v codex >/dev/null || die "codex CLI not found"
+mkdir -p "$out"
+if [ "$cmd" = resume ] && [ -n "$thread" ]; then
+  echo "codex-task: $cmd started; thread_id=$thread  (resume: codex resume $thread); logs: $out" >&2
+else
+  echo "codex-task: $cmd started; logs: $out" >&2
+fi
+
+set +e
+if [ "$cmd" = review ]; then
+  (cd "$cwd" && "${argv[@]}" > "$out/events.log" 2>&1 </dev/null)
+  rc=$?
+elif [ "$brief" = - ]; then
+  save_tf=""; [ "$cmd" != run ] || save_tf="$thread_file"
+  (cd "$cwd" && "${argv[@]}" 2> "$out/stderr.log") | stream_events "$out/events.jsonl" "$save_tf"
+  rc=${PIPESTATUS[0]}
+else
+  save_tf=""; [ "$cmd" != run ] || save_tf="$thread_file"
+  (cd "$cwd" && "${argv[@]}" < "$brief" 2> "$out/stderr.log") | stream_events "$out/events.jsonl" "$save_tf"
+  rc=${PIPESTATUS[0]}
+fi
+set -e
+
+if [ "$cmd" = run ] && [ -s "$out/events.jsonl" ]; then
+  if [ -n "$thread_file" ] && [ -s "$thread_file" ]; then
+    thread=$(cat "$thread_file")
+  else
+    thread=$(awk 'match($0, /"type":"thread\.started","thread_id":"[^"]+"/) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^.*"thread_id":"/, "", s)
+      sub(/"$/, "", s)
+      print s
+      exit
+    }' "$out/events.jsonl")
+    [ -z "$thread" ] || [ -z "$thread_file" ] || printf '%s\n' "$thread" > "$thread_file"
+  fi
+fi
+
+if [ -s "$out/report.md" ]; then report=$(cat "$out/report.md")
+else report="(no report produced; see $out)"; fi
+
+if [ "$cmd" != review ] && [ "$append" = 1 ]; then
+  { printf '\n## Result — %s %s exit=%s thread=%s\n\n' "$cmd" "$(date '+%Y-%m-%d %H:%M')" "$rc" "${thread:-?}"
+    printf '%s\n' "$report"; } >> "$append_to"
+fi
+
+echo "===== codex-task $cmd exit=$rc ====="
+printf '%s\n' "$report"
+[ -s "$out/report.md" ] || tail -n 20 "$out"/stderr.log "$out"/events.log 2>/dev/null || true
+echo
+echo "report: $out/report.md"
+[ "$cmd" = review ] || [ "$append" = 0 ] || echo "appended to: $append_to"
+[ -z "$thread" ] || [ "$cmd" = review ] || echo "codex thread: $thread"
+exit "$rc"
