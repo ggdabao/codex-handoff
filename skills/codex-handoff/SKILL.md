@@ -1,104 +1,93 @@
 ---
 name: codex-handoff
-description: 将已确认方案中的单个边界清晰模块交给本机 OpenAI Codex CLI 沙箱实施，并由指挥官 Agent 完成定向复验与分级 Review。适用于指挥官规划 + Codex 编码实施、将 Review 发现交回 Codex 修复，或对高风险改动执行强制只读的 Codex 第二意见二审；兼容 Antigravity、Claude Code、Gemini CLI、Cursor 等任意可执行 Shell 的 Agent。
+description: >-
+  将已确认方案中的边界清晰模块交给本机 OpenAI Codex CLI 沙箱实施，并由指挥官 Agent 完成定向复验与分级 Review。
+  适用于：指挥官规划 + Codex 编码实施；收到直接粘贴的外部 CR 清单（P0/P1/P2）时先对照源码验真分诊再派发修复；
+  MR 解冲突与前瞻防撞车；以及对高风险改动或已提交分支执行强制只读的 Codex 交叉终审。
+  兼容 Antigravity、Claude Code、Gemini CLI、Cursor 等任意可执行 Shell 的 Agent。
 ---
 
 # Codex 规划与实施交接（Codex Handoff）
 
-你是**指挥官（Commander）**：负责方案规划、经用户确认后派发任务、复验并 Review，以及按项目规范收尾提交。
+你是**指挥官（Commander）**：负责核对基线、经用户确认后派发任务、定向复验与 Review、以及按项目规范收尾提交。
 Codex 是**执行者（Executor）**：在沙箱内编辑代码、跑本块离线单测并按固定格式汇报。
-同一时刻**只有一个写手**：Codex 运行期间指挥官不修改仓库；指挥官 Review 期间 Codex 保持空闲。
+同一时刻**只有一个写手**：Codex 运行期间指挥官不改仓；指挥官 Review 期间 Codex 空闲。不要用其他内置子 Agent 当第二个代码写手（详见 `references/commanders.md`）。
 
-所有 Codex 调用统一通过以下脚本完成：
+## 统一脚本入口
 
 ```bash
 S=<this skill dir>/scripts/codex-task.sh
 $S check                                                  # 检查 codex CLI 安装与登录态
-$S new    --cwd <repo> --slug <name> --plan-ref <M3-2>   # 生成仓库外交接单（自动快照脏工作区基线），打印路径
-$S list   --cwd <repo>                                    # 列出该仓库的历史交接单（跨会话续接用）
-$S status --handoff <handoff.md> [--tail 8]               # 查看运行中/最近一次任务进度，不打断 Codex
-$S run    --cwd <repo> --brief <handoff.md> [--effort medium|high|xhigh|ultra] [--fast|--tier default|fast] [--worktree]
-$S resume --cwd <repo> --brief <fix.md> --append-to <handoff.md> [--fast|--tier default|fast]   # 续接绑定会话修复
-$S review --cwd <repo> [--uncommitted|--base main|--commit SHA] [--focus "state transitions, retry budgets"] [--fast|--tier default|fast]   # 强制只读二审
+$S new    --cwd <repo> --slug <name> --plan-ref <M3-2>   # 生成仓库外交接单（快照脏工作区基线），打印路径
+$S list   --cwd <repo>                                    # 列出本仓库历史交接单（跨会话续接用）
+$S status --handoff <handoff.md> [--tail 8]               # 查看运行中/最近一次进度，不打断 Codex
+$S run    --cwd <repo> --brief <handoff.md> [--model <id>] [--effort low|medium|high|xhigh|ultra] [--fast|--tier default|fast] [--worktree]
+$S resume --cwd <repo> --brief <fix.md> --append-to <handoff.md> [--model <id>] [--effort ...] [--fast|--tier default|fast]
+$S review --cwd <repo> [--uncommitted|--base <branch|sha>|--commit <sha>] [--focus "<焦点>"] [--model <id>] [--effort ...] [--fast|--tier default|fast]
 $S <run|resume|review> ... --dry-run                      # 只打印将执行的 codex 命令
 ```
 
-`run` / `resume` 结束后，脚本会自动将 Codex 报告追加到交接单末尾（`## Result — …`）并打印。
-- **会话强绑定与实时 `thread_id`**：Codex 吐出 `thread.started` 时，`run` 会立刻向 stderr 打印 `codex-task: thread_id=<id> (resume: codex resume <id>)` 并落盘 `<handoff>.thread`（无需等待任务结束）。`resume` 启动时即打印绑定 `thread_id` 并严格续接该线程，不使用「本目录最近一次会话」，中间插入 `review` 或其它任务也不会续错；`--thread ID` 可显式覆盖，`--last` 仅在明确需要时使用。
-- **强制只读二审（非口头承诺）**：
-  - `review` 使用 `sandbox_mode="read-only"` 且启用 `--ignore-user-config`，不加载任何 MCP 服务器或插件（其工具不受沙箱约束）。
-  - 仅安全透传 `~/.codex/config.toml` 顶层的只读模型参数（`model`、未传 `--effort` 时的 `model_reasoning_effort`、未传 `--fast`/`--tier` 时的 `service_tier`、`model_context_window`、`model_auto_compact_token_limit`），登录态不受影响。
-- 未传 `--model`、`--effort`、`--fast`/`--tier` 时均继承 `~/.codex/config.toml` 默认配置，且永不使用 `--dangerously-*` 危险参数。
+- **默认继承与灵活覆盖**：未传 `--model`、`--effort`、`--fast`/`--tier` 时均继承 `~/.codex/config.toml`；需要调整时必须使用具名参数（如 `--model <id>`），切勿把模型名当作位置参数。脚本永不使用 `--dangerously-*`。
+- **强绑定与强制只读**：`run` 实时写入 `<handoff>.thread`，`resume` 严格续接该线程（中间穿插 `review` 不会续错）；`review` 由脚本强制 `sandbox_mode="read-only"` 且隔离 MCP/插件，结果不追加进交接单。`run`/`resume` 结束后自动把 Codex 报告追加到交接单末尾并打印。
 
-## 文件归属与写权边界
-
-本 skill 不另起第二份计划，一切遵循项目自身规则：
+## 文件归属与适用边界
 
 | 内容 | 位置 | 写权归属 |
 | --- | --- | --- |
-| 长期协作规则 | `AGENTS.md`（Codex 原生读取；`CLAUDE.md` / `GEMINI.md` 建议软链指向它） | 指挥官与用户 |
-| **主计划（Plan of record）** | 项目规则指定位置（如 `docs/plan.md`、Issue / PR 描述） | 指挥官（交接前定稿） |
-| **交接单（Handoff file）** | 仓库外 `~/.local/state/codex-handoff/<repo>/`（由 `new` 创建） | 指挥官写工单；脚本追加结果 |
-| 问题台账 / 技术债 / 计划勾选 | 项目文档（如 `docs/issues.md`、`docs/plan.md`） | **仅指挥官**；Codex 仅在报告中列候选 |
+| 长期协作规则 | `AGENTS.md`（Codex 原生读取） | 指挥官与用户 |
+| **主计划（Plan of record）** | 项目指定文档 / Issue / PR | 指挥官（交接前定稿） |
+| **交接单（Handoff file）** | 仓库外 `~/.local/state/codex-handoff/<repo>/` | 指挥官写工单；脚本追加结果 |
+| 问题台账 / 技术债 / 计划勾选 | 项目文档（如 `docs/issues.md`、`docs/plan.md`） | **仅指挥官**；Codex 仅列候选 |
 | 代码、测试、Changelog | 仓库内 | Codex |
 
-交接单放在仓库外的原因：它是单块执行单而非权威计划，不会污染仓库或泄露到公开库，同时可跨会话通过 `list` 找回上下文。最终结论与 commit SHA 回写进主计划。
-
-## 何时不必交接
-
-只需改几行、现有测试即可证明，且不涉及权限、安全、资金或数据写入的小改动，指挥官直接改完验证比走一轮交接更划算。只把**边界清晰、有可运行验收命令的独立模块**交给 Codex。
+**何时不必交接**：只改几行、现有测试即可证明，且不涉及权限、安全、资金或数据写入的小改动，指挥官直接改完验证更划算；只把**边界清晰、有可运行验收命令的独立模块**交给 Codex。
 
 ## 标准工作流
 
-1. **先定方案**：待实施块必须先落入主计划并经用户确认。按模块切块，一次交接只做一个块，不要交整个里程碑。
-   - 涉及权限、数据写入、资金、状态机、并发、时钟或共享配额的高风险块，必须在规划阶段先定好**全局不变量与失败/重试矩阵**——绝大多数多轮返工都源于只给局部补丁指令而未说清系统不变量。
-2. **编写交接单**：执行 `new`（会自动快照当前未提交/未跟踪文件基线，防止 Codex 误改），按 `references/brief-template.md` 补全：
-   - 范围（写清结果与约束，非必要不过度限定内部并发接线）、**不变量与失败/重试矩阵**、**必证边界用例**、禁区文件、**停止条件**、硬限制与定向验收命令；
-   - **落笔前先用代码核对契约**（多数返工出在指挥官交接前未核实）：
-     - 凡交接单引用的已有常量、状态枚举、共享聚合函数或 payload 字段，先 `grep` 核对全部写入口与消费方；
-     - 明确写清是沿用还是新建，以及旧缓存/旧记录缺少新字段时的回退逻辑；
-     - 必证边界用例的期望值必须从真实代码/数据**实测**得出；估算值须标明 *assumed*，避免期望写错迫使 Codex 强行凑结果；
-   - 若仓库对文件行数有上限，提前检查目标测试文件行数，接近上限时指示 Codex 新建聚焦测试文件；
+1. **定方案与核对前提（开工前先反问）**：
+   - 待实施块先落入主计划并经用户确认；按模块切块，一次只交一个块，不交整个里程碑。
+   - 涉及权限、数据写入、资金、状态机、并发、时钟或共享配额的高风险块，规划阶段先定清**全局不变量与失败/重试矩阵**。
+   - **开工前门禁**：检查工作区、基线与相关源码；若发现前置 MR 未合入、方案与最新代码冲突、产品口径不明，或存在可顺手清理的旧兼容包袱，**先列带编号 + 推荐选项的短问题反问用户**，确认后再派发，不闷头脑补。
+2. **编写交接单**：执行 `$S new`，按 `references/brief-template.md` 补全范围（写结果与约束，不过度限定内部接线）、不变量与失败矩阵、必证边界用例、禁区文件、停止条件与定向验收命令：
+   - **落笔前先用代码核对契约**：`grep` 核对交接单引用的常量、枚举、聚合函数与字段的全部写入口和消费方；明确沿用还是新建，以及是否需要兼容旧记录（除非需求明确，不默认堆叠多余旧兼容分支）；
+   - 必证边界用例的期望值须从真实代码/数据**实测**，估算值标明 *assumed*；
+   - 若仓库限制单文件行数，先检查目标测试文件行数，接近上限时让 Codex 新建聚焦测试文件；
    - 引用主计划而非大段复述，使用用户的语言撰写。
-3. **派发执行**：`run [--effort low|medium|high|xhigh|ultra] [--fast|--tier default|fast]`
-   - 不传 `--effort` / `--tier` 即继承 `~/.codex/config.toml`；紧急任务可传 `--fast` 单次提速而不改全局配置；按需指定 `--effort`（小而明确的块用 `medium`，常规/跨模块用 `high`/`xhigh`，深度诊断用 `ultra`）。
-   - 仅在破坏性改动或执行期间需占用主工作区时才加 `--worktree`（注意下文 worktree 限制）。
-   - 任务可能运行 10–60 分钟，等待方式见「长任务等待」。
-4. **复审验收（不要轻信报告）**：按 `references/review-checklist.md` 执行快速、定向的本地复审（**全仓回归交给 CI**）：
-   - **仅做定向验证——不要在本地跑全仓测试**（例如未改动模块的完整 `pytest tests`），除非用户明确要求。本地只重跑 lint/typecheck、`git diff --check`、本块直接关联的定向单测/边界测试，以及沙箱受限测试（HTTP / 监听端口 / 浏览器测试）。
-   - 逐行读关键 Diff（安全/权限红线，确认 Codex 未悄悄放宽、跳过或删除原有测试断言）；逐项审计本次新增或修改的状态字段、锁、队列、退避、缓存、时钟比较与表字段；检查是否存在**在损坏机制上叠补丁或特判绕过**（要求在范围内做干净的根因修复，否则触发第 5 步的 `Fresh-thread reset`）；涉及运行时文件时核对隔离哈希。
-   - 按 P0 / P1 / P2 分级。除 1–2 行明显笔误外，指挥官不直接替 Codex 改块，其余打回修复。
-5. **修复循环（最多 2 轮）**：把 P0 / P1 写成简短修复单（凡涉及锁、队列、退避、缓存、状态迁移或表字段，必附 3 行 **Coupling check**），执行 `resume --brief fix.md --append-to handoff.md` 后重新复审。
-   - 2 轮仍不通过或 Codex 触发停止条件时，**立即停下找用户决策**，绝不无人值守无限循环。
-   - **Fresh-thread reset（新线程重置）**：若修复过程出现补丁越叠越歪、底层机制漂移，果断停止并升级重新设计，或整理不变量后新开 `run` 线程，不在退化的长 `resume` 线程上死磕。
-   - 若仅剩多故障叠加且可恢复的极端边界问题，提前带「记为已知边界 vs. 修复/改设计」找用户拍板。
-6. **只读第二意见（交叉二审）**：
-   - 执行 `review --uncommitted --focus "<审查焦点>"`（强制只读）作交叉复核——对高风险改动（权限、数据写入、删除、资金/交易，以及影响关键决策的只读汇总视图）为必选项，日常交付也推荐在收尾前跑一次。它补充而不替代指挥官审查。
-   - `--focus` 从第 4 步清点出的新状态/锁/缓存/时钟/表字段推导，使用**中性工程措辞**（避免使用攻击/漏洞类措辞误触发内容过滤）。
-   - 在 `run` 和 `resume` 之间插入 `review` 完全安全，因为 `resume` 绑定交接单专属 `thread_id`。
-7. **收尾交付**：遵守仓库 `AGENTS.md` 的提交策略——若仓库要求用户明确确认后再提交（或不确定时），先向用户汇报复审结果等待确认，不擅自 commit。提交时按块提交、重构单独提交（Codex 沙箱通常无 `.git` 写权）。
-   - 将结果摘要与提交号（提交后）回写主计划，并从 Codex 报告的候选中登记问题台账与技术债。
-   - 在交接单末尾追加一行 `Review outcome`（格式见 `references/review-checklist.md` 第 8 步），用于跨任务统计返工根因。
-   - Push、建 PR/MR 与部署仅在用户明确口令后执行；只部署已提交版本。
+3. **派发执行**：执行 `$S run`，按当前任务体量与用户当次要求决定 `--effort` / `--fast`（或直接继承默认配置）。仅在破坏性改动或需保留主工作区时才加 `--worktree`。
+   - **长任务等待**：优先用原生异步后台（如 Antigravity `run_command` 设 `WaitMsBeforeAsync≈3000` + `NotificationTimeoutSeconds`）启动后立刻结束本轮等待自动唤醒，**绝不轮询或重复启动**；需查进度时调 `$S status`。其他宿主见 `references/commanders.md`。
+4. **定向复审验收（不轻信报告）**：按 `references/review-checklist.md` 复审：
+   - **严守按执行方拆分验收（绝不在本地跑全仓测试）**：Codex 只跑 lint/typecheck + 本块离线单测；指挥官在本地只重跑 lint/typecheck、`git diff --check`、本块直接关联定向单测及沙箱受限测试（HTTP / 监听端口 / 浏览器）；**全仓回归交给提 PR/MR 后的 CI**（解冲突、修 CI 后同样只跑受影响单测，除非用户明确要求跑全量）。
+   - 逐行读关键 Diff（安全/权限红线，确认未削弱、跳过或删减原有测试断言）；清点新增/修改的状态字段、锁、队列、退避、缓存、时钟与表字段；核查是否存在**在损坏机制上叠补丁**。
+   - 按 P0 / P1 / P2 分级；除 1–2 行明显笔误外不替 Codex 改块，其余打回修复。
+5. **修复循环（最多 2 轮，修前必判“治本 vs 补丁”）**：
+   - 将真实 P0 / P1 写成简短修复单（涉及锁/队列/退避/缓存/状态迁移/表字段时必附 3 行 **Coupling check**），执行 `$S resume --brief fix.md --append-to handoff.md` 后复审。
+   - **治本判定门禁**：第 2 轮修复，或同一模块连续修出同类小问题时，派发 `resume` 前先判定是**单点遗漏**还是**底层机制缺陷**。若已出现补丁越叠越歪、假设漂移，立即停下触发 **Fresh-thread reset**（升级重设计，或整理不变量后新开 `$S run` 线程，不在退化长线程上死磕）。
+   - 2 轮仍不通过、触发停止条件、或仅剩可恢复多故障极端边界时，立刻停下带选项找用户拍板。
+6. **强制只读交叉二审**：
+   - 高风险改动（权限、数据写入/删除、资金/交易、影响决策的只读汇总视图）必跑 `$S review --uncommitted --focus "<焦点>"`，日常交付也推荐收尾前跑一次。
+   - `--focus` 从第 4 步清点出的风险面推导，使用**中性工程措辞**（避免攻击/漏洞字眼触发内容过滤）。
+7. **收尾交付**：
+   - 遵守仓库 `AGENTS.md` 提交策略：未获明确指令前不擅自 commit / push / 建 MR；按块提交，重构单独提交。
+   - **标配「人话版改动说明」**：汇报技术复审与验证结果后，固定附一段人话版说明（① 改前有什么问题 → ② 改完后实际体验/系统行为变化，前后对比 → ③ 是否需要配套 UI/配置/运维动作；不堆砌内部类名），方便直接贴进 MR 描述。
+   - 回写主计划（含 commit SHA）、登记问题台账与技术债，并在交接单末尾追加 `Review outcome`（格式见 `references/review-checklist.md`）。
+   - **提完 MR 即止**：推送、建 MR 并返回链接后即结束，**不主动启动后台监控或轮询 CI 流水线**（除非用户明确要求盯 CI）；部署仅在用户明确口令后且仅部署已提交版本。
 
-## 长任务等待
+## 外部 CR 清单验真分诊（直接粘贴自动触发）
 
-按当前宿主能力优先选择第一项：
-- **原生后台异步 + 完成自动唤醒**（如 Antigravity 的 `run_command` 配合 `WaitMsBeforeAsync` 约 `3000` 与 `NotificationTimeoutSeconds`，或 Claude Code 的 `run_in_background`）：启动后立即结束本轮工具调用，不轮询、不重复启动仍在运行的任务；收到超时提醒或用户询问进度时执行 `$S status --handoff <handoff.md>`。
-- **长超时前台执行**（≥ 60 分钟）。
-- **兜底方案**：`nohup $S run ... > run.log 2>&1 &`，低频使用 `$S status --handoff <handoff.md>` 或检查 `===== codex-task` 结束行。
+当用户直接粘贴外部 CR 机器人或同事的 `P0 / P1 / P2` 审查清单时（即使未附额外指令），**严禁不经核实就整包丢给 Codex**，固定按三步走：
+
+1. **源码逐条验真**：对照当前分支真实源码核实每条是否真实可复现，直接剔除误报、已修复项或产品已放弃路径。
+2. **治本判定 + P2 风险过滤**：
+   - 标明每条真实问题是**单点修复**还是需要**结构性治本**；
+   - 对每条 P2 显式评估**「修复收益 vs 引入新 bug / 增加锁与状态复杂度的风险」**——罕见多条件边界且改法易引入耦合风险的 P2 默认建议**不修（就地收口）**。
+3. **先表后修**：先向用户输出极简分诊表（`编号 | 真/假 | 建议动作：必修 / 建议治本 / 建议不修（原因）`），**等用户确认（如回“修”）后再派 Codex 实施并定向复验**（仅当用户贴清单时已明确要求直接修真问题，才跳过确认直接派发）。
+
+## 常用快捷模式
+
+- **MR 解冲突与前瞻防撞车**：解冲突前，除拉取最新 `origin/master` 外，顺手核查同队列中排在本 MR 前方、处于 `opened` 且**非 Draft** 的待合 MR，识别重叠文件并在可行范围内提前规避二次冲突；可派 Codex 解冲突，解完仅跑受影响单测与边界检查。
+- **独立只读终审（Clean-room Audit）**：重要分支本地提交后、提 MR 前的新窗口冷启动审计，使用 `$S review --base <base-sha> --focus "<焦点>"` 精准限定 `base..HEAD`（防止混入远端期间无关提交），并按需只读主计划指定行号核对红线。
 
 ## 沙箱与 Worktree 限制
 
-- Codex 的 `workspace-write` 沙箱通常**无法写 `.git`、无法监听端口，且可能无外网**：
-  - 提交、HTTP / 浏览器测试、网络检查由指挥官在本地完成。
-  - 交接单明确规定：因沙箱受限无法执行的项归入「Unverified」，**严禁为绕开沙箱改写或削弱测试**。
-  - **按执行方拆分验收**：Codex 只跑 lint、typecheck 和**本块直接相关的离线单测**（绝不跑全仓测试）；指挥官在本地复跑本块定向验证 + 沙箱受限项（HTTP / 端口 / 浏览器测试、`git diff --check`、构建与外部工具）；全仓回归交给提 PR/MR 后的 CI 流水线。
-- `--worktree` 仅隔离文件：
-  - 同一分支不能同时检出到两个 worktree；
-  - 端口、数据库和本地缓存共享，勿并行跑会争抢它们的任务；
-  - 在 Codex 报告的 worktree 内复审与提交后再合并。
-
-## 单指挥官原则
-
-一个任务同一时刻只由一个 Agent 编排。不要让多个指挥官同时调度同一工作，也不要把指挥官内置的编排器或子 Agent 当作 Codex 之外的第二个代码写手。详见 `references/commanders.md`。
+- Codex 的 `workspace-write` 沙箱通常**无法写 `.git`、无法监听端口、且可能无外网**：提交、HTTP/浏览器测试与外网核查由指挥官本地完成；沙箱无法验证的项归入「Unverified」，**严禁为绕开沙箱改写或削弱测试**。
+- `--worktree` 仅隔离文件：同一分支不可同时检出到两个 worktree；端口、数据库与本地缓存共享；须在 Codex 报告的 worktree 内复审与提交后再合并。

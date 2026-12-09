@@ -14,7 +14,7 @@
 #   resume --cwd DIR --brief FILE|- --append-to HANDOFF
 #                                            continue the Codex session bound to HANDOFF
 #                                            (or --thread ID; --last only if explicitly asked)
-#   review --cwd DIR [--uncommitted|--base BRANCH|--commit SHA] [--focus TEXT]
+#   review --cwd DIR [--uncommitted|--base BRANCH|SHA|--commit SHA] [--focus TEXT]
 #                                            second-opinion review, enforced read-only:
 #                                            read-only sandbox, user config / MCP / plugins not loaded
 # Options:
@@ -74,7 +74,7 @@ while [ $# -gt 0 ]; do
     --tail) tail_n=${2:?--tail needs a number}; shift 2 ;;
     --dry-run) dry=1; shift ;;
     --uncommitted) scope="--uncommitted"; shift ;;
-    --base) scope="--base"; scope_arg=${2:?--base needs a branch}; shift 2 ;;
+    --base) scope="--base"; scope_arg=${2:?--base needs a branch or commit sha}; shift 2 ;;
     --commit) scope="--commit"; scope_arg=${2:?--commit needs a sha}; shift 2 ;;
     --focus) focus=${2:?--focus needs text}; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -370,7 +370,7 @@ case "$cmd" in
         --base) what="the changes on the current branch relative to $scope_arg (git diff $scope_arg...HEAD)" ;;
         --commit) what="the changes introduced by commit $scope_arg (git show $scope_arg)" ;;
       esac
-      argv+=("Review $what. Report concrete bugs with file:line, severity (P0/P1/P2) and a failure scenario. Focus: $focus")
+      argv+=("Review $what. Report concrete bugs with file:line, severity (P0/P1/P2) and a failure scenario. Distinguish structural root causes from local patches; skip speculative style nitpicks. Focus: $focus")
     fi ;;
 esac
 
