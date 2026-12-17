@@ -29,6 +29,7 @@ UI:
 - Out of scope: … (other modules, unrelated refactors)
 - Do not edit: AGENTS.md, docs/plan*.md, docs/issues*.md (commander maintains them)
 - Pre-existing working-tree changes (preserve untouched; never revert or mix): <DIRTY_FILES>
+  (Fresh-thread reset: keep only the user's original baseline here; move Codex's own earlier edits to Scope as rewritable)
 
 ## Stop conditions
 Stop and report instead of expanding scope if:
@@ -70,12 +71,12 @@ Do not end the report with a question.
 
 ## Fix round (for `resume`)
 
-Keep fix rounds short (the bound Codex thread already has context). Before dispatching a fix round, confirm each item is a real root-cause fix rather than stacking patches on a broken mechanism.
+Keep fix rounds short (the bound Codex thread already has context). Before dispatching a fix round, verify every P0/P1 against live source (never auto-loop on low-ROI or extreme-edge P2s) and confirm each item is a real root-cause fix rather than stacking patches on a broken mechanism.
 
 If any fix **introduces or alters a lock, queue, backoff, cache, state transition, or schema column**, include the 3-line **Coupling check**:
 
 ```markdown
-Fix round <n> — findings to fix (stay within Scope; prefer clean structural root-cause fixes over conditional patch-stacking):
+Fix round <n> — verified P0/P1 findings to fix (stay within Scope; fix root causes & invariants cleanly, do NOT stack conditional special-case patches; hit Stop conditions if a clean root-cause fix would escalate lock/state complexity or exceed Scope):
 1. [P0] <file:line> — <what is wrong> → <expected behaviour + regression assertion>
 2. [P1] …
 
@@ -86,3 +87,12 @@ Coupling check (include whenever adding/changing a lock, backoff, queue, cache, 
 
 Re-run the targeted acceptance commands and report in the same format. Do not end with a question.
 ```
+
+## Fresh-thread reset (new `run`, user-confirmed)
+
+Use only after a circuit breaker in `review-checklist.md` Step 7 fired and the user confirmed the reset (at most once per block; the round counter carries over).
+
+1. Create a new handoff with `codex-task.sh new` (new slug, e.g. `<slug>-reset`) so the new thread binding does not overwrite the old one.
+2. Fix the baseline that `new` captured: `<DIRTY_FILES>` now also lists Codex's edits from the failed rounds. Keep only the user's original baseline (copy it from the old handoff) under *Pre-existing working-tree changes*; list Codex's earlier edits under **Scope** as "may rewrite or revert within this block".
+3. Add a short **Lessons from failed rounds** section to Scope: the invariants that kept breaking, the patch approaches that failed, and the root-cause direction to take instead.
+4. Dispatch with `codex-task.sh run`; never `resume` the drifted thread.
